@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import math
+import random
 import sqlite3
 
 from ..db.sqlite import Database
 from ..enums.location_kind_enum import LocationKind
 from ..models.locations import Location
 from ..services.locations_validator import LocationValidator
-
+from ..services.rumor_service import RumorService
 
 class GeoStore:
     """Convenience wrapper providing CRUD / search helpers for the USSR-style schema."""
@@ -15,6 +16,7 @@ class GeoStore:
     def __init__(self, db: Database):
         self.db = db
         self.validator = LocationValidator(db)
+        self.rumor_service = RumorService(db)
 
     # --------------------------------------------------------------------- #
     # CRUD & lookup methods
@@ -58,6 +60,7 @@ class GeoStore:
         self,
         name: str,
         kind: LocationKind | None = None,
+        include_alt = False,
         limit: int = 100
     ) -> list[Location]:
         filters = {"name":name}
@@ -65,7 +68,25 @@ class GeoStore:
         if kind is not None:
             filters["kind"] = kind.value
 
-        return self.db.find_all(Location,filters, limit=limit)
+        locations = self.db.find_all(Location,filters, limit=limit)
+
+        if locations:
+            return locations
+
+         # If include_alt is True and we didn't find by main name, try alternative names
+        if include_alt:
+
+            locations = self.db.find_all_by_raw_where(
+                Location,
+                f"name_alt_json LIKE %?%",
+                [name],
+                limit=limit
+            )
+            if locations:
+                return locations
+
+        return []
+
         
     def list_children(
         self, parent_id: int, 
@@ -199,3 +220,56 @@ class GeoStore:
             * math.sin(dlon / 2) ** 2
         )
         return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    
+    def register_toponym_mention(
+        self,
+        name: str,
+        event_id: str,
+        anchor_location_id: int | None = None,
+        suspected_kind: LocationKind | None = None,
+        suspected_coords: tuple[float, float] | None = None,
+        create_rumor_chance: float = 0.3
+    ) -> dict:
+        # Step 1: Try to find an exact location match (including alternative names)
+        locations = self.find_locations_by_name(name, include_alt=True)
+        if locations:
+            # We found at least one location with this name (either main or alternative)
+            # But note: there might be multiple, we'll take the first one? Or should we return all? 
+            # The requirement says: if there's an exact match, return the location id.
+            # We'll return the first one.
+            return {"resolved": "location", "id": locations[0].id}
+
+        # Step 2: Check for existing rumor
+        rumor = self.rumor_service.find_rumor_by_name(name)
+        if rumor:
+            # Bump the rumor
+            rumor_id = self.rumor_service.add_or_bump_rumor(
+                name=name,
+                event_id=event_id,
+                suspected_kind=suspected_kind,
+                suspected_parent_id=anchor_location_id,
+                suspected_lat=suspected_coords[0] if suspected_coords else None,
+                suspected_lon=suspected_coords[1] if suspected_coords else None,
+            )
+            # Check for auto-promotion
+            promoted_id = self.rumor_service.try_auto_promote_rumor(rumor_id)
+            result = {"resolved": "rumor", "id": rumor_id, "bumped": True}
+            if promoted_id:
+                result["promoted_to_location_id"] = promoted_id
+            return result
+
+        # Step 3: Decide whether to create a new rumor
+        if random.random() < create_rumor_chance:
+            # Create a new rumor
+            rumor_id = self.rumor_service.add_or_bump_rumor(
+                name=name,
+                event_id=event_id,
+                suspected_kind=suspected_kind,
+                suspected_parent_id=anchor_location_id,
+                suspected_lat=suspected_coords[0] if suspected_coords else None,
+                suspected_lon=suspected_coords[1] if suspected_coords else None,
+            )
+            return {"resolved": "rumor", "id": rumor_id, "created": True}
+
+        # Step 4: Otherwise, return resolved none
+        return {"resolved": "none"}
